@@ -54,6 +54,32 @@ func TestTagOperations_ReadMIFAREBlockWithKey(t *testing.T) {
 		assert.Equal(t, block1, got)
 	})
 
+	t.Run("sends the key type, block, key and last four UID bytes", func(t *testing.T) {
+		t.Parallel()
+		transport := &rawTagopsTransport{MockTransport: pn532.NewMockTransport()}
+		transport.SelectTarget()
+		transport.QueueResponses(0x40, []byte{0x41, 0x00}, append([]byte{0x41, 0x00}, block1...))
+		device, err := pn532.New(transport)
+		require.NoError(t, err)
+		uid := []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}
+		ops := &TagOperations{
+			device:         device,
+			tagType:        pn532.TagTypeMIFARE,
+			mifareInstance: pn532.NewMIFARETag(device, uid, 0x08),
+		}
+
+		_, err = ops.ReadMIFAREBlockWithKey(context.Background(), 5, pn532.MIFAREKeyB, key)
+		require.NoError(t, err)
+
+		sent := transport.commandData(0x40)
+		require.NotEmpty(t, sent)
+		// Target 1, auth with key B, first block of sector 1, key, UID tail.
+		want := []byte{0x01, 0x61, 0x04}
+		want = append(want, key...)
+		want = append(want, 0x56, 0x78, 0x9A, 0xBC)
+		assert.Equal(t, want, sent[0])
+	})
+
 	t.Run("reports a wrong key", func(t *testing.T) {
 		t.Parallel()
 		mt := pn532.NewMockTransport()
