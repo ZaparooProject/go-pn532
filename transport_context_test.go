@@ -255,12 +255,13 @@ func TestContextCancellationDuringOperationPhases(t *testing.T) {
 			mock := NewMockTransport()
 			mock.SetDelay(tt.setupDelay)
 
+			// Started before the deadline is set, as in the test below.
+			start := time.Now()
 			ctx := createContextForTest(t, tt)
 
 			cmd := byte(0x02) // GetFirmwareVersion
 			args := []byte{}
 
-			start := time.Now()
 			_, err := mock.SendCommand(ctx, cmd, args)
 			elapsed := time.Since(start)
 
@@ -349,13 +350,15 @@ func TestContextTimeoutVsTransportTimeoutInteraction(t *testing.T) {
 			// Configure mock to return success after delay
 			mock.SetResponse(0x02, []byte{0x00})
 
+			// The clock starts before the deadline does, so a busy runner
+			// cannot make the call look shorter than the context timeout.
+			start := time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), tt.contextTimeout)
 			defer cancel()
 
 			cmd := byte(0x02) // GetFirmwareVersion
 			args := []byte{}
 
-			start := time.Now()
 			_, err := mock.SendCommand(ctx, cmd, args)
 			elapsed := time.Since(start)
 
