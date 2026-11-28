@@ -57,6 +57,11 @@ type Session struct {
 	pauseChan            chan struct{}
 	resumeChan           chan struct{}
 	ackChan              chan struct{}
+	// cycleTurn is held by whoever is talking to the tag: the polling loop
+	// for a whole cycle, callbacks included, or a write for the whole write.
+	// A write takes it after pausing, so it never sends a command in the
+	// middle of a cycle's reads.
+	cycleTurn            chan struct{}
 	OnFeliCaUnavailable  func(err error)
 	OnCardChanged        func(ctx context.Context, tag *pn532.DetectedTag) error
 	device               *pn532.Device
@@ -88,6 +93,7 @@ func NewSession(device *pn532.Device, config *Config) *Session {
 		pauseChan:  make(chan struct{}, 1),
 		resumeChan: make(chan struct{}, 1),
 		ackChan:    make(chan struct{}, 1),
+		cycleTurn:  make(chan struct{}, 1),
 	}
 	// Until the FeliCa retry configuration reaches the PN532, the first poll
 	// sends it. Start sends it up front; WriteToNextTag may poll first.
@@ -269,6 +275,13 @@ func (s *Session) pauseWithAck(ctx context.Context) error {
 		return nil // Another goroutine beat us to it
 	}
 
+	// An ack the loop sent for an earlier pause that nobody waited for would
+	// otherwise answer this one at once.
+	select {
+	case <-s.ackChan:
+	default:
+	}
+
 	// Send pause signal with context-aware non-blocking send
 	select {
 	case s.pauseChan <- struct{}{}:
@@ -340,6 +353,9 @@ func (s *Session) executeWriteToTag(
 // WriteToNextTag waits for the next tag detection and performs a write operation
 // This method blocks until a tag is detected or timeout occurs
 // sessionCtx controls session lifetime, writeCtx controls write operation lifetime
+//
+// It waits for a polling cycle under way to finish, callbacks included, so it
+// must not be called from OnCardDetected, OnCardChanged or OnCardRemoved.
 func (s *Session) WriteToNextTag(
 	sessionCtx context.Context,
 	writeCtx context.Context,
@@ -364,6 +380,12 @@ func (s *Session) WriteToNextTag(
 	defer cancel()
 	stopOnWriteCancel := context.AfterFunc(writeCtx, cancel)
 	defer stopOnWriteCancel()
+
+	// Wait for a cycle already under way to finish its reads.
+	if err := s.takeCycleTurn(timeoutCtx); err != nil {
+		return waitEndedError(timeoutCtx, writeCtx)
+	}
+	defer s.releaseCycleTurn()
 
 	// Poll continuously until we find a tag or timeout
 	ticker := time.NewTicker(s.config.PollInterval)
@@ -409,6 +431,9 @@ func waitEndedError(timeoutCtx, writeCtx context.Context) error {
 // WriteToTag performs a thread-safe write operation to a detected tag
 // This method pauses polling during the write to prevent interference
 // sessionCtx controls session lifetime, writeCtx controls write operation lifetime
+//
+// It waits for a polling cycle under way to finish, callbacks included, so it
+// must not be called from OnCardDetected, OnCardChanged or OnCardRemoved.
 func (s *Session) WriteToTag(
 	sessionCtx context.Context,
 	writeCtx context.Context,
@@ -424,6 +449,19 @@ func (s *Session) WriteToTag(
 		return fmt.Errorf("failed to pause polling: %w", err)
 	}
 	defer s.Resume()
+
+	// Wait for a cycle already under way to finish its reads.
+	turnCtx, cancel := context.WithCancel(sessionCtx)
+	defer cancel()
+	stopOnWriteCancel := context.AfterFunc(writeCtx, cancel)
+	defer stopOnWriteCancel()
+	if err := s.takeCycleTurn(turnCtx); err != nil {
+		if writeErr := writeCtx.Err(); writeErr != nil {
+			return writeErr
+		}
+		return fmt.Errorf("failed to pause polling: %w", err)
+	}
+	defer s.releaseCycleTurn()
 
 	return s.executeWriteToTag(writeCtx, detectedTag, writeFn)
 }
@@ -540,7 +578,12 @@ func (s *Session) runPollingLoop(ctx context.Context, cycleFunc func(context.Con
 	// sluggish or unresponsive transport cannot delay Start's exit indefinitely.
 	// This keeps the goroutine that runs Start honest about cancellation even
 	// when the hardware is wedged on its first command.
-	if err := s.configureInitialHardware(ctx); err != nil {
+	if err := s.takeCycleTurn(ctx); err != nil {
+		return err
+	}
+	err := s.configureInitialHardware(ctx)
+	s.releaseCycleTurn()
+	if err != nil {
 		return err
 	}
 
@@ -552,7 +595,7 @@ func (s *Session) runPollingLoop(ctx context.Context, cycleFunc func(context.Con
 			return err
 		}
 
-		if err := cycleFunc(ctx); err != nil {
+		if err := s.runCycle(ctx, cycleFunc); err != nil {
 			return err
 		}
 
@@ -560,6 +603,34 @@ func (s *Session) runPollingLoop(ctx context.Context, cycleFunc func(context.Con
 			return err
 		}
 	}
+}
+
+// runCycle runs one polling cycle while holding the cycle turn, so a write
+// cannot send a command until the cycle, and any callback it calls, is done.
+func (s *Session) runCycle(ctx context.Context, cycleFunc func(context.Context) error) error {
+	if err := s.takeCycleTurn(ctx); err != nil {
+		return err
+	}
+	defer s.releaseCycleTurn()
+	// A write may have paused polling while this cycle waited for its turn.
+	if s.isPaused.Load() {
+		return nil
+	}
+	return cycleFunc(ctx)
+}
+
+// takeCycleTurn waits for the cycle turn or for ctx to end.
+func (s *Session) takeCycleTurn(ctx context.Context) error {
+	select {
+	case s.cycleTurn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Session) releaseCycleTurn() {
+	<-s.cycleTurn
 }
 
 // executeSinglePollingCycle performs one polling cycle and processes results

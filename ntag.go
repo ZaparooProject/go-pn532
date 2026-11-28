@@ -141,6 +141,9 @@ type NTAGTag struct {
 	BaseTag
 	tagType NTAGType
 	hasNDEF bool // true if tag has valid NDEF CC (magic byte 0xE1)
+	// upperPagesChecked is set once a page beyond NTAG213's last one has been
+	// read, so the boundary check is not repeated for every page written.
+	upperPagesChecked bool
 }
 
 // AccessControlConfig holds the access control settings for NTAG tags
@@ -948,7 +951,9 @@ func (*NTAGTag) prepareBlockData(data []byte, startIndex int) []byte {
 	return data[startIndex:end]
 }
 
-// verifyWrittenData reads back written data and compares it to the original
+// verifyWrittenData reads back written data and compares it to the original.
+// A READ answers four pages at once, so the data is read back four pages per
+// command.
 func (t *NTAGTag) verifyWrittenData(ctx context.Context, expectedData []byte, startBlock uint8) error {
 	numBlocks := (len(expectedData) + ntagBlockSize - 1) / ntagBlockSize
 
@@ -957,29 +962,69 @@ func (t *NTAGTag) verifyWrittenData(ctx context.Context, expectedData []byte, st
 		return fmt.Errorf("too many blocks to verify: %d exceeds uint8 range", numBlocks)
 	}
 
-	for i := range numBlocks {
+	for i := 0; i < numBlocks; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
 		block := startBlock + uint8(i)
-		readData, err := t.ReadBlock(ctx, block)
+		readData, err := t.readPagesForVerify(ctx, block, min(ntagPagesPerRead, numBlocks-i))
 		if err != nil {
 			return fmt.Errorf("verification read failed (block %d): %w", block, err)
 		}
 
-		startIdx := i * ntagBlockSize
-		expected := t.prepareBlockData(expectedData, startIdx)
-
-		if !bytes.Equal(readData[:len(expected)], expected) {
-			Debugf("Write verify fail block %d: want %X, got %X",
-				block, expected, readData[:len(expected)])
-			return fmt.Errorf("%w at block %d", ErrWriteVerificationFailed, block)
+		pages := min(len(readData)/ntagBlockSize, numBlocks-i)
+		for p := range pages {
+			expected := t.prepareBlockData(expectedData, (i+p)*ntagBlockSize)
+			got := readData[p*ntagBlockSize : p*ntagBlockSize+len(expected)]
+			if !bytes.Equal(got, expected) {
+				Debugf("Write verify fail block %d: want %X, got %X", int(block)+p, expected, got)
+				return fmt.Errorf("%w at block %d", ErrWriteVerificationFailed, int(block)+p)
+			}
 		}
+		i += pages
 	}
 
 	Debugf("NTAG write verification successful: %d blocks verified", numBlocks)
 	return nil
+}
+
+// ntagPagesPerRead is how many pages one READ command answers with.
+const ntagPagesPerRead = 4
+
+// readPagesForVerify reads back pages starting at block and returns whole
+// pages, at least one. A READ normally answers four pages; a response with
+// fewer is used as far as it goes and the caller reads the rest. A clone that
+// refuses READ through InDataExchange is read one page at a time instead.
+func (t *NTAGTag) readPagesForVerify(ctx context.Context, block uint8, pages int) ([]byte, error) {
+	if t.requiresRawType2Commands() {
+		data, err := t.readRawType2Pages(ctx, block, ntagPagesPerRead*ntagBlockSize)
+		if err != nil {
+			return nil, fmt.Errorf("%w (block %d): %w", ErrTagReadFailed, block, err)
+		}
+		return data, nil
+	}
+
+	data, err := t.device.SendDataExchangeWithRetry(ctx, []byte{ntagCmdRead, block})
+	switch {
+	case err == nil && len(data) >= ntagBlockSize:
+		return data[:len(data)/ntagBlockSize*ntagBlockSize], nil
+	case err == nil:
+		return nil, fmt.Errorf("%w: invalid response length %d (expected at least %d)",
+			ErrTagReadFailed, len(data), ntagBlockSize)
+	case !IsPN532AuthenticationError(err):
+		return nil, fmt.Errorf("%w (block %d): %w", ErrTagReadFailed, block, err)
+	}
+
+	out := make([]byte, 0, pages*ntagBlockSize)
+	for p := range pages {
+		page, pageErr := t.ReadBlock(ctx, block+uint8(p))
+		if pageErr != nil {
+			return nil, pageErr
+		}
+		out = append(out, page...)
+	}
+	return out, nil
 }
 
 // FastRead performs a fast read operation on NTAG tags
@@ -1361,16 +1406,29 @@ func (t *NTAGTag) validateWriteBoundary(ctx context.Context, block uint8) error 
 	case NTAGType215, NTAGType216:
 		// If tag claims to be NTAG215/216 but we're writing beyond NTAG213 boundary,
 		// do a quick boundary check to catch counterfeit tags
-		if block >= 45 { // Beyond NTAG213 total pages (0-44)
-			// Test if we can actually read this page first
-			if !t.canAccessPage(ctx, block) {
-				return fmt.Errorf("write to block %d failed: actual tag appears to be NTAG213 "+
-					"(only 45 pages), not %s as reported by GET_VERSION", block, t.getTagTypeName())
-			}
+		if block >= 45 && !t.upperPagesChecked { // Beyond NTAG213 total pages (0-44)
+			return t.checkUpperPages(ctx, block)
 		}
 	}
 
 	return nil
+}
+
+// checkUpperPages confirms a tag reporting NTAG215 or NTAG216 answers block,
+// which an NTAG213 does not have. It is made once per tag: the first page
+// that answers shows the tag has more than NTAG213's pages.
+func (t *NTAGTag) checkUpperPages(ctx context.Context, block uint8) error {
+	if t.canAccessPage(ctx, block) {
+		t.upperPagesChecked = true
+		return nil
+	}
+	// A tag that left the field answers no page at all, which is not a
+	// smaller tag.
+	if _, err := t.ReadBlock(ctx, ntagPageCC); err != nil {
+		return fmt.Errorf("write to block %d failed: tag stopped answering: %w", block, err)
+	}
+	return fmt.Errorf("write to block %d failed: actual tag appears to be NTAG213 "+
+		"(only 45 pages), not %s as reported by GET_VERSION", block, t.getTagTypeName())
 }
 
 // ProbeActualMemorySize probes the tag to find its actual memory size.

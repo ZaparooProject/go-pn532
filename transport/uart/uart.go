@@ -595,6 +595,33 @@ func (t *Transport) singleWakeUpAttempt(ctx context.Context) error {
 	return t.drainWithRetry(ctx, "wake up")
 }
 
+// abortSettleDelay is how long the PN532 is given to drop a command after the
+// host's ACK frame, before its input is discarded.
+const abortSettleDelay = 20 * time.Millisecond
+
+// abortPendingCommand sends the host ACK frame, which makes a PN532 give up a
+// command it is still running (§6.2.2.1.d). A PN532 left waiting in
+// InListPassiveTarget by a process that exited ignores new commands until
+// then, so this is sent before the first command on a newly opened port. A
+// PN532 with nothing running ignores it.
+func (t *Transport) abortPendingCommand(ctx context.Context) error {
+	t.traceTX(ackFrame, "ACK (abort)")
+	n, err := t.port.Write(ackFrame)
+	if err != nil {
+		return t.handleWriteError("abort", err)
+	} else if n != len(ackFrame) {
+		return pn532.NewTransportWriteError("abort", t.portName)
+	}
+	if err := t.drainWithRetry(ctx, "abort"); err != nil {
+		return err
+	}
+	if err := sleepCtx(ctx, abortSettleDelay); err != nil {
+		return err
+	}
+	_ = t.port.ResetInputBuffer()
+	return nil
+}
+
 // markDisconnected sets the disconnected flag, indicating the device is gone.
 // Safe to call from within locked sections (does not acquire mu).
 func (t *Transport) markDisconnected() {
@@ -831,6 +858,13 @@ func (t *Transport) writeFrameAttempt(ctx context.Context, frm []byte, attempt i
 
 	if err := t.wakeUp(ctx); err != nil {
 		return nil, err
+	}
+
+	// PN532Killer firmware is never sent a host ACK frame.
+	if !t.connectionEstablished && t.profile != profilePN532Killer {
+		if err := t.abortPendingCommand(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	t.traceTX(frm, fmt.Sprintf("Cmd 0x%02X (attempt %d)", frm[6], attempt+1))
