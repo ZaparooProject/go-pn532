@@ -1058,3 +1058,20 @@ func TestTagOperations_MakeReadOnly_UnsupportedTypes(t *testing.T) {
 		assert.ErrorIs(t, err, ErrUnsupportedTag)
 	}
 }
+
+func TestInitFromDetectedTag_KeepsReadError(t *testing.T) {
+	t.Parallel()
+
+	mockTransport := pn532.NewMockTransport()
+	device, err := pn532.New(mockTransport)
+	require.NoError(t, err)
+	mockTransport.SetError(0x40, pn532.ErrTransportTimeout)
+
+	err = New(device).InitFromDetectedTag(context.Background(), &pn532.DetectedTag{
+		Type:     pn532.TagTypeNTAG,
+		UIDBytes: []byte{0x04, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06},
+	})
+
+	require.ErrorIs(t, err, ErrUnsupportedTag)
+	require.ErrorIs(t, err, pn532.ErrTransportTimeout)
+}

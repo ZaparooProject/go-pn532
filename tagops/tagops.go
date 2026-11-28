@@ -61,8 +61,10 @@ type TagOperations struct {
 	tag            *pn532.DetectedTag
 	ntagInstance   *pn532.NTAGTag
 	mifareInstance *pn532.MIFARETag
-	tagType        pn532.TagType
-	totalPages     int
+	// initErr is why the last NTAG initialization failed.
+	initErr    error
+	tagType    pn532.TagType
+	totalPages int
 }
 
 // New creates a new TagOperations instance
@@ -100,6 +102,10 @@ func (t *TagOperations) DetectTag(ctx context.Context) error {
 //  2. Multiple init retries - handle transient RF communication failures
 //  3. Re-detection loop - if init keeps failing, re-poll for the tag
 //     (the initial detection may have caught the card mid-slide)
+//
+// When initialization keeps failing the error matches ErrUnsupportedTag and,
+// if a read failed, the error from that read, so a caller can tell a tag that
+// does not answer from one it cannot use.
 func (t *TagOperations) InitFromDetectedTag(ctx context.Context, tag *pn532.DetectedTag) error {
 	if tag == nil {
 		return ErrNoTag
@@ -130,6 +136,9 @@ func (t *TagOperations) InitFromDetectedTag(ctx context.Context, tag *pn532.Dete
 		}
 	}
 
+	if t.initErr != nil {
+		return fmt.Errorf("%w: %w", ErrUnsupportedTag, t.initErr)
+	}
 	return ErrUnsupportedTag
 }
 
@@ -205,6 +214,8 @@ func (t *TagOperations) detectAndInitializeTag(ctx context.Context) error {
 		return ErrNoTag
 	}
 
+	t.initErr = nil
+
 	// Tag type is determined by SAK during detection
 	switch t.tag.Type {
 	case pn532.TagTypeMIFARE:
@@ -273,6 +284,7 @@ func (t *TagOperations) tryInitNTAG(ctx context.Context) bool {
 		}
 	}
 
+	t.initErr = lastErr
 	if lastErr != nil {
 		pn532.Debugf("NTAG init failed after %d attempts: %v", initMaxRetries, lastErr)
 	}
