@@ -123,8 +123,12 @@ func (a *AutoPollResult) determineMIFAREType() TagType {
 
 // isMIFAREPattern checks if ATQ/SAK matches known MIFARE patterns
 func isMIFAREPattern(atq []byte, sak byte) bool {
-	return (atq[0] == 0x00 && atq[1] == 0x04 && sak == 0x08) || // MIFARE Classic 1K
-		(atq[0] == 0x00 && atq[1] == 0x02 && sak == 0x18) // MIFARE Classic 4K
+	for _, p := range mifarePatterns {
+		if atq[0] == p.atq[0] && atq[1] == p.atq[1] && sak == p.sak {
+			return true
+		}
+	}
+	return false
 }
 
 // extractUID extracts UID bytes and hex string from TargetData based on tag type

@@ -84,6 +84,12 @@ const (
 	MIFAREKeyB = 0x01
 )
 
+// sakMIFAREMini is the SAK a MIFARE Mini (5 sectors) answers with.
+const sakMIFAREMini = 0x09
+
+// mifareAuthUIDLen is how many UID bytes the authentication command takes.
+const mifareAuthUIDLen = 4
+
 // Retry levels (progressive recovery)
 type retryLevel int
 
@@ -1165,10 +1171,10 @@ func (t *MIFARETag) Authenticate(ctx context.Context, sector uint8, keyType byte
 
 	// Build authentication command
 	// CRITICAL: Protocol requires key first, then UID (per PN532 manual and working implementations)
-	cmd := make([]byte, 0, 2+len(secureKeyCopy)+4)
+	cmd := make([]byte, 0, 2+len(secureKeyCopy)+mifareAuthUIDLen)
 	cmd = append(cmd, mifareCmdAuth+keyType, block)
 	cmd = append(cmd, secureKeyCopy...) // Key must come first
-	cmd = append(cmd, t.uid[:4]...)     // UID comes second
+	cmd = append(cmd, t.authUID()...)   // UID comes second
 
 	_, err := t.device.SendDataExchange(ctx, cmd)
 	if err != nil {
@@ -1187,6 +1193,40 @@ func (t *MIFARETag) Authenticate(ctx context.Context, sector uint8, keyType byte
 	t.authMutex.Unlock()
 
 	return nil
+}
+
+// authUID returns the UID bytes the authentication command takes. A 4-byte
+// UID is used as is. A 7-byte UID authenticates with its last four bytes,
+// as libnfc and NXP's guidance for double-size UIDs do.
+func (t *MIFARETag) authUID() []byte {
+	if len(t.uid) <= mifareAuthUIDLen {
+		return t.uid
+	}
+	return t.uid[len(t.uid)-mifareAuthUIDLen:]
+}
+
+// ReadBlockWithKey authenticates the block's sector with the given key and
+// reads the block. It is for tags whose sectors use keys other than the NDEF
+// and factory keys, such as toy figures with published per-sector keys.
+//
+// The tag is selected again first, which drops any earlier authentication
+// and wakes a tag left halted by a failed one, such as the key probing done
+// when the tag was detected. A failed authentication also leaves the tag
+// selected again, so the caller can go on to try other keys.
+func (t *MIFARETag) ReadBlockWithKey(ctx context.Context, block, keyType uint8, key []byte) ([]byte, error) {
+	if err := t.ResetAuthState(ctx); err != nil && (ctx.Err() != nil || isTransportLockup(err)) {
+		return nil, err
+	}
+
+	if err := t.authenticateOnce(ctx, block/mifareSectorSize, keyType, key); err != nil {
+		return nil, err
+	}
+
+	data, err := t.ReadBlock(ctx, block)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // authenticateOnce performs a single authentication attempt with quick reinit on failure.

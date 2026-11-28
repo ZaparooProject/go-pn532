@@ -474,6 +474,11 @@ func TestIdentifyTagType(t *testing.T) {
 		{name: "MIFARE_Classic_1K", expectedType: TagTypeMIFARE, atq: []byte{0x00, 0x04}, sak: 0x08},
 		{name: "MIFARE_Classic_4K", expectedType: TagTypeMIFARE, atq: []byte{0x00, 0x02}, sak: 0x18},
 		{name: "MIFARE_Compatible", expectedType: TagTypeMIFARE, atq: []byte{0x01, 0x00}, sak: 0x04},
+		{name: "MIFARE_Mini", expectedType: TagTypeMIFARE, atq: []byte{0x00, 0x04}, sak: 0x09},
+		{name: "MIFARE_Mini_7Byte_UID", expectedType: TagTypeMIFARE, atq: []byte{0x00, 0x44}, sak: 0x09},
+		{name: "MIFARE_Classic_1K_7Byte_UID", expectedType: TagTypeMIFARE, atq: []byte{0x00, 0x44}, sak: 0x08},
+		{name: "MIFARE_Classic_4K_7Byte_UID", expectedType: TagTypeMIFARE, atq: []byte{0x00, 0x42}, sak: 0x18},
+		{name: "MIFARE_TNP3xxx_Skylanders", expectedType: TagTypeMIFARE, atq: []byte{0x0F, 0x01}, sak: 0x01},
 
 		// Unknown patterns
 		{name: "Unknown_Invalid_ATQ", expectedType: TagTypeUnknown, atq: []byte{0x00}, sak: 0x00},

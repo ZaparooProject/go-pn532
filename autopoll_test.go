@@ -248,3 +248,27 @@ func BenchmarkToDetectedTag(b *testing.B) {
 		_ = result.ToDetectedTag()
 	}
 }
+
+func TestAutoPollIsMIFAREPattern(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		atq  []byte
+		sak  byte
+		want bool
+	}{
+		{name: "Classic 1K", atq: []byte{0x00, 0x04}, sak: 0x08, want: true},
+		{name: "Mini", atq: []byte{0x00, 0x04}, sak: 0x09, want: true},
+		{name: "Mini 7-byte UID", atq: []byte{0x00, 0x44}, sak: 0x09, want: true},
+		{name: "TNP3xxx", atq: []byte{0x0F, 0x01}, sak: 0x01, want: true},
+		{name: "NTAG", atq: []byte{0x00, 0x44}, sak: 0x00, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isMIFAREPattern(tc.atq, tc.sak); got != tc.want {
+				t.Errorf("isMIFAREPattern(%X, %02X) = %v, want %v", tc.atq, tc.sak, got, tc.want)
+			}
+		})
+	}
+}
