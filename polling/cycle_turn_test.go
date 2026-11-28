@@ -43,10 +43,14 @@ func startSessionInCallback(t *testing.T, release <-chan struct{}, callbackDone 
 
 	entered := make(chan struct{})
 	var once atomic.Bool
-	session.OnCardDetected = func(_ context.Context, _ *pn532.DetectedTag) error {
+	session.OnCardDetected = func(callbackCtx context.Context, _ *pn532.DetectedTag) error {
 		if once.CompareAndSwap(false, true) {
 			close(entered)
-			<-release
+			// A failed test never closes release; cleanup cancels instead.
+			select {
+			case <-release:
+			case <-callbackCtx.Done():
+			}
 			callbackDone.Store(true)
 		}
 		return nil
@@ -170,4 +174,57 @@ func TestSession_PauseIgnoresStaleAck(t *testing.T) {
 
 	require.NoError(t, session.pauseWithAck(context.Background()))
 	assert.True(t, acked.Load(), "pause returned on the stale ack, before the loop acknowledged")
+}
+
+func TestSession_WriteToTagGivesUpWhileCycleRuns(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	var callbackDone atomic.Bool
+	session := startSessionInCallback(t, release, &callbackDone)
+	defer close(release)
+	write := func(_ context.Context, _ pn532.Tag) error {
+		t.Error("write ran while the polling cycle was still in its callback")
+		return nil
+	}
+
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelWrite()
+	err := session.WriteToTag(context.Background(), writeCtx, createTestDetectedTag(), write)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	sessionCtx, cancelSession := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelSession()
+	err = session.WriteToTag(sessionCtx, context.Background(), createTestDetectedTag(), write)
+	require.ErrorContains(t, err, "failed to pause polling")
+}
+
+func TestSession_PollingStopsWhileWaitingForTurn(t *testing.T) {
+	t.Parallel()
+
+	device, _ := createMockDeviceWithTransport(t)
+	session := NewSession(device, nil)
+	session.cycleTurn <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cycle := func(context.Context) error {
+		t.Error("cycle ran without the turn")
+		return nil
+	}
+
+	require.ErrorIs(t, session.runPollingLoop(ctx, cycle), context.Canceled)
+	require.ErrorIs(t, session.runCycle(ctx, cycle), context.Canceled)
+}
+
+func TestSession_CycleSkippedWhenPaused(t *testing.T) {
+	t.Parallel()
+
+	device, _ := createMockDeviceWithTransport(t)
+	session := NewSession(device, nil)
+	session.isPaused.Store(true)
+
+	require.NoError(t, session.runCycle(context.Background(), func(context.Context) error {
+		t.Error("cycle ran while paused")
+		return nil
+	}))
 }

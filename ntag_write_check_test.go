@@ -130,3 +130,53 @@ func TestNTAGVerifyContinuesAfterShortRead(t *testing.T) {
 	require.NoError(t, tag.verifyWrittenData(context.Background(), expected, 4))
 	assert.Equal(t, 2, transport.GetCallCount(cmdInDataExchange))
 }
+
+// A clone that refuses READ through InDataExchange is verified page by page.
+func TestNTAGVerifyReadsPageByPageAfterAuthError(t *testing.T) {
+	t.Parallel()
+
+	device, transport := createMockDeviceWithTransport(t)
+	transport.QueueResponses(cmdInDataExchange, []byte{0x41, 0x14})
+	transport.SetResponse(cmdInDataExchange, ntagReadResponse([]byte{1, 2, 3, 4}))
+
+	tag := NewNTAGTag(device, []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}, 0)
+	tag.tagType = NTAGType213
+	require.NoError(t, tag.verifyWrittenData(context.Background(), []byte{1, 2, 3, 4}, 4))
+}
+
+func TestNTAGVerifyReportsFailedReads(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]func(*MockTransport){
+		"no whole page": func(transport *MockTransport) {
+			transport.SetResponse(cmdInDataExchange, ntagReadResponse([]byte{1, 2}))
+		},
+		"read error": func(transport *MockTransport) {
+			transport.SetError(cmdInDataExchange, errors.New("tag left the field"))
+		},
+	}
+	for name, setup := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			device, transport := createMockDeviceWithTransport(t)
+			setup(transport)
+
+			tag := NewNTAGTag(device, []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}, 0)
+			tag.tagType = NTAGType213
+			err := tag.verifyWrittenData(context.Background(), []byte{1, 2, 3, 4}, 4)
+			require.ErrorIs(t, err, ErrTagReadFailed)
+		})
+	}
+}
+
+func TestNTAGVerifyReportsFailedRawRead(t *testing.T) {
+	t.Parallel()
+
+	device, transport := newRawType2Device(t)
+	transport.SetError(cmdInCommunicateThru, errors.New("tag left the field"))
+
+	tag := NewNTAGTag(device, []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}, 0)
+	tag.tagType = NTAGType213
+	err := tag.verifyWrittenData(context.Background(), []byte{1, 2, 3, 4}, 4)
+	require.ErrorIs(t, err, ErrTagReadFailed)
+}

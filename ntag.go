@@ -995,14 +995,19 @@ const ntagPagesPerRead = 4
 // readPagesForVerify reads back pages starting at block and returns whole
 // pages, at least one. A READ normally answers four pages; a response with
 // fewer is used as far as it goes and the caller reads the rest. A clone that
-// refuses READ through InDataExchange is read one page at a time instead.
+// refuses READ through InDataExchange, or a raw transport that answers short of
+// four pages, is read one page at a time instead.
 func (t *NTAGTag) readPagesForVerify(ctx context.Context, block uint8, pages int) ([]byte, error) {
 	if t.requiresRawType2Commands() {
 		data, err := t.readRawType2Pages(ctx, block, ntagPagesPerRead*ntagBlockSize)
-		if err != nil {
+		switch {
+		case err == nil:
+			return data, nil
+		case errors.Is(err, errRawType2ShortResponse):
+			return t.readPagesOneByOne(ctx, block, pages)
+		default:
 			return nil, fmt.Errorf("%w (block %d): %w", ErrTagReadFailed, block, err)
 		}
-		return data, nil
 	}
 
 	data, err := t.device.SendDataExchangeWithRetry(ctx, []byte{ntagCmdRead, block})
@@ -1016,6 +1021,10 @@ func (t *NTAGTag) readPagesForVerify(ctx context.Context, block uint8, pages int
 		return nil, fmt.Errorf("%w (block %d): %w", ErrTagReadFailed, block, err)
 	}
 
+	return t.readPagesOneByOne(ctx, block, pages)
+}
+
+func (t *NTAGTag) readPagesOneByOne(ctx context.Context, block uint8, pages int) ([]byte, error) {
 	out := make([]byte, 0, pages*ntagBlockSize)
 	for p := range pages {
 		page, pageErr := t.ReadBlock(ctx, block+uint8(p))

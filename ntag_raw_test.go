@@ -354,3 +354,16 @@ func TestNTAGTagRawType2WriteNDEFAndVerify(t *testing.T) {
 	assert.Equal(t, blocks+reads+1, transport.GetCallCount(cmdInCommunicateThru))
 	assert.Zero(t, transport.GetCallCount(cmdInDataExchange))
 }
+
+func TestNTAGTagRawType2VerifyAcceptsSinglePageResponses(t *testing.T) {
+	t.Parallel()
+
+	device, transport := newRawType2Device(t)
+	transport.SetResponse(cmdInCommunicateThru, []byte{0x43, 0x00, 0x01, 0x02, 0x03, 0x04})
+
+	tag := NewNTAGTag(device, []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}, 0)
+	tag.tagType = NTAGType213
+	require.NoError(t, tag.verifyWrittenData(context.Background(), []byte{1, 2, 3, 4}, 4))
+	// One four-page read that came back short, then the page on its own.
+	assert.Equal(t, 2, transport.GetCallCount(cmdInCommunicateThru))
+}
