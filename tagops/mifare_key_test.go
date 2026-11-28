@@ -74,7 +74,8 @@ func TestTagOperations_ReadMIFAREBlockWithKey(t *testing.T) {
 		sent := transport.commandData(0x40)
 		require.NotEmpty(t, sent)
 		// Target 1, auth with key B, first block of sector 1, key, UID tail.
-		want := []byte{0x01, 0x61, 0x04}
+		want := make([]byte, 0, 3+len(key)+4)
+		want = append(want, 0x01, 0x61, 0x04)
 		want = append(want, key...)
 		want = append(want, 0x56, 0x78, 0x9A, 0xBC)
 		assert.Equal(t, want, sent[0])
