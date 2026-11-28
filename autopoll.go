@@ -56,33 +56,69 @@ type AutoPollResult struct {
 // ToDetectedTag converts an AutoPollResult to a DetectedTag.
 // Handles UID extraction and tag type mapping.
 func (a *AutoPollResult) ToDetectedTag() *DetectedTag {
-	// Map AutoPollTarget to TagType first
-	tagType := a.mapToTagType()
-
-	// Extract UID from target data - format varies by tag type
-	var uid string
-	var uidBytes []byte
-
-	uidBytes, uid = a.extractUID(tagType)
-
-	return &DetectedTag{
-		Type:       tagType,
-		UID:        uid,
-		UIDBytes:   uidBytes,
+	detected := &DetectedTag{
+		Type:       a.mapToTagType(),
 		TargetData: a.TargetData,
 		DetectedAt: time.Now(),
 	}
+
+	if a.isTypeA() {
+		if target, ok := parseTypeATarget(a.TargetData); ok {
+			detected.ATQ = target.atq
+			detected.SAK = target.sak
+			detected.UIDBytes = target.uid
+		}
+	} else {
+		detected.UIDBytes = a.extractUID()
+	}
+	detected.UID = hex.EncodeToString(detected.UIDBytes)
+
+	return detected
+}
+
+// isTypeA reports whether the target answered as ISO14443 Type A.
+func (a *AutoPollResult) isTypeA() bool {
+	return a.Type == AutoPollGeneric106kbps || a.Type == AutoPollMifare || a.Type == AutoPollISO14443A
+}
+
+// typeATarget is the decoded data of an ISO14443 Type A target.
+type typeATarget struct {
+	atq []byte
+	uid []byte
+	sak byte
+}
+
+// Offsets in Type A target data: [Tg][SENS_RES(2)][SEL_RES][NFCID1 length]
+// [NFCID1...], optionally followed by an ATS.
+const (
+	typeAATQOffset    = 1
+	typeASAKOffset    = 3
+	typeAUIDLenOffset = 4
+	typeAUIDOffset    = 5
+)
+
+// parseTypeATarget decodes Type A target data. It returns false when the data
+// is too short for the header or for the UID length it declares.
+func parseTypeATarget(data []byte) (typeATarget, bool) {
+	if len(data) < typeAUIDOffset {
+		return typeATarget{}, false
+	}
+	end := typeAUIDOffset + int(data[typeAUIDLenOffset])
+	if end == typeAUIDOffset || end > len(data) {
+		return typeATarget{}, false
+	}
+	return typeATarget{
+		atq: data[typeAATQOffset:typeASAKOffset],
+		sak: data[typeASAKOffset],
+		uid: data[typeAUIDOffset:end],
+	}, true
 }
 
 // mapToTagType maps AutoPollTarget to appropriate TagType
 func (a *AutoPollResult) mapToTagType() TagType {
 	switch a.Type {
-	case AutoPollGeneric106kbps, AutoPollISO14443A:
-		// 106kbps cards could be NTAG or MIFARE - default to NTAG as it's most common
-		// in testing and more universally compatible
-		return TagTypeNTAG
-	case AutoPollMifare:
-		return a.determineMIFAREType()
+	case AutoPollGeneric106kbps, AutoPollISO14443A, AutoPollMifare:
+		return a.determineTypeAType()
 	case AutoPollFeliCa212, AutoPollFeliCa424, AutoPollGeneric212kbps, AutoPollGeneric424kbps:
 		return TagTypeFeliCa
 	case AutoPollISO14443B, AutoPollISO14443B4:
@@ -96,28 +132,26 @@ func (a *AutoPollResult) mapToTagType() TagType {
 	}
 }
 
-// determineMIFAREType analyzes TargetData to distinguish between MIFARE and NTAG
-func (a *AutoPollResult) determineMIFAREType() TagType {
-	if len(a.TargetData) < 10 {
-		return TagTypeMIFARE
-	}
-
-	// Extract ATQ (bytes 7-8) and SAK (byte 9) from TargetData
-	atq := a.TargetData[7:9]
-	sak := a.TargetData[9]
-
-	// Check if this matches known NTAG patterns
-	if isStandardNTAGPattern(atq, sak) || isAdditionalNTAGPattern(atq, sak) {
+// determineTypeAType uses ATQ and SAK to distinguish MIFARE from NTAG. A
+// target that matches neither is treated as NTAG. Data that cannot be decoded
+// keeps the type AutoPoll was asked for.
+func (a *AutoPollResult) determineTypeAType() TagType {
+	target, ok := parseTypeATarget(a.TargetData)
+	if !ok {
+		if a.Type == AutoPollMifare {
+			return TagTypeMIFARE
+		}
 		return TagTypeNTAG
 	}
 
-	// Check if this matches known MIFARE patterns
-	if isMIFAREPattern(atq, sak) {
+	if isStandardNTAGPattern(target.atq, target.sak) || isAdditionalNTAGPattern(target.atq, target.sak) {
+		return TagTypeNTAG
+	}
+
+	if isMIFAREPattern(target.atq, target.sak) {
 		return TagTypeMIFARE
 	}
 
-	// If it doesn't match standard MIFARE patterns but AutoPoll detected it as MIFARE,
-	// it's likely an NTAG card that doesn't match our known patterns - default to NTAG
 	return TagTypeNTAG
 }
 
@@ -131,25 +165,15 @@ func isMIFAREPattern(atq []byte, sak byte) bool {
 	return false
 }
 
-// extractUID extracts UID bytes and hex string from TargetData based on tag type
-func (a *AutoPollResult) extractUID(tagType TagType) (uidBytes []byte, uid string) {
+// extractUID returns the UID of a target that is not ISO14443 Type A: the
+// first seven bytes of its data, or four when there are fewer.
+func (a *AutoPollResult) extractUID() []byte {
 	switch {
 	case len(a.TargetData) < 4:
-		// Handle edge case of very short target data
-		return a.TargetData, hex.EncodeToString(a.TargetData)
-	case tagType == TagTypeMIFARE && len(a.TargetData) >= 8:
-		// MIFARE Classic: UID is typically 4 bytes
-		// TargetData format for MIFARE: [TgType][NbTg][ATQ][SAK][UID4][additional]
-		// For TargetData like 010004080463CF41E4, UID appears to be bytes 4-7: 0463CF41
-		uidBytes := a.TargetData[4:8]
-		return uidBytes, hex.EncodeToString(uidBytes)
+		return a.TargetData
 	case len(a.TargetData) >= 7:
-		// NTAG/other cards: UID is typically first 7 bytes
-		uidBytes := a.TargetData[:7]
-		return uidBytes, hex.EncodeToString(uidBytes)
+		return a.TargetData[:7]
 	default:
-		// Fallback for shorter data
-		uidBytes := a.TargetData[:4]
-		return uidBytes, hex.EncodeToString(uidBytes)
+		return a.TargetData[:4]
 	}
 }

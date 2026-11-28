@@ -480,7 +480,7 @@ func (d *Device) identifyTagTypeFromTarget(targetType AutoPollTarget, atq []byte
 
 // parseTargetData extracts UID, ATQ, and SAK from InAutoPoll target data
 // The format depends on the target type:
-// - Type A (ISO14443A): [SENS_RES(2), SEL_RES(1), NFCID1_LEN(1), NFCID1...]
+// - Type A (ISO14443A): [Tg(1), SENS_RES(2), SEL_RES(1), NFCID1_LEN(1), NFCID1...]
 // - Type B (ISO14443B): [ATQB(11), ATTRIB_RES_LEN(1), ATTRIB_RES...]
 // - FeliCa: [POL_RES(18) or POL_RES(20)]
 func (d *Device) parseTargetData(targetType AutoPollTarget, targetData []byte) (uid, atq []byte, sak byte) {
@@ -503,41 +503,14 @@ func (d *Device) parseTargetData(targetType AutoPollTarget, targetData []byte) (
 	return uid, atq, sak
 }
 
-// parseISO14443AData parses ISO14443 Type A target data
+// parseISO14443AData parses ISO14443 Type A target data. Data that cannot be
+// decoded gives zero values.
 func (*Device) parseISO14443AData(targetData []byte) (uid, atq []byte, sak byte) {
-	uid = []byte{0x00, 0x00, 0x00, 0x00}
-	atq = []byte{0x00, 0x00}
-	sak = 0x00
-
-	if len(targetData) < 4 {
-		return uid, atq, sak
+	target, ok := parseTypeATarget(targetData)
+	if !ok {
+		return []byte{0x00, 0x00, 0x00, 0x00}, []byte{0x00, 0x00}, 0x00
 	}
-
-	// Parse ATQ and SAK from the first 3 bytes
-	atq = targetData[0:2] // SENS_RES (ATQ)
-	sak = targetData[2]   // SEL_RES (SAK)
-
-	// Try parsing UID length at offset 3 first (test/mock format)
-	// Format: ATQ(2) + SAK(1) + UID_LENGTH(1) + UID(n)
-	if len(targetData) > 3 {
-		uidLen := targetData[3]
-		if uidLen > 0 && len(targetData) >= 4+int(uidLen) {
-			uid = targetData[4 : 4+int(uidLen)]
-			return uid, atq, sak
-		}
-	}
-
-	// Try parsing UID length at offset 4 (real hardware format)
-	// Format: ATQ(2) + SAK(1) + UNKNOWN(1) + UID_LENGTH(1) + UID(n)
-	if len(targetData) > 4 {
-		uidLen := targetData[4]
-		if uidLen > 0 && len(targetData) >= 5+int(uidLen) {
-			uid = targetData[5 : 5+int(uidLen)]
-			return uid, atq, sak
-		}
-	}
-
-	return uid, atq, sak
+	return target.uid, target.atq, target.sak
 }
 
 // parseJewelData parses Jewel target data

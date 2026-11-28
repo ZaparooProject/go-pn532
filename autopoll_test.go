@@ -16,7 +16,10 @@
 package pn532
 
 import (
+	"fmt"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // TestAutoPollResultToDetectedTag tests the ToDetectedTag method
@@ -49,7 +52,7 @@ func getAutoPollTestCases() []autoPollTestCase {
 			name: "NTAG card with 7-byte UID",
 			result: AutoPollResult{
 				Type:       AutoPollGeneric106kbps,
-				TargetData: []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0},
+				TargetData: []byte{0x01, 0x00, 0x44, 0x00, 0x07, 0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC},
 			},
 			expectedType:   TagTypeNTAG,
 			expectedUID:    "04123456789abc",
@@ -59,10 +62,10 @@ func getAutoPollTestCases() []autoPollTestCase {
 			name: "MIFARE card with 4-byte UID",
 			result: AutoPollResult{
 				Type:       AutoPollMifare,
-				TargetData: []byte{0x01, 0x23, 0x45, 0x67, 0x89},
+				TargetData: []byte{0x01, 0x00, 0x04, 0x08, 0x04, 0x63, 0xCF, 0x41, 0xE4},
 			},
 			expectedType:   TagTypeMIFARE,
-			expectedUID:    "01234567",
+			expectedUID:    "63cf41e4",
 			expectedLength: 4,
 		},
 		{
@@ -82,14 +85,14 @@ func getAutoPollTestCases() []autoPollTestCase {
 				TargetData: []byte{0xFF, 0xEE},
 			},
 			expectedType:   TagTypeNTAG,
-			expectedUID:    "ffee",
-			expectedLength: 2,
+			expectedUID:    "",
+			expectedLength: 0,
 		},
 		{
 			name: "ISO14443A mapped to NTAG",
 			result: AutoPollResult{
 				Type:       AutoPollISO14443A,
-				TargetData: []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77},
+				TargetData: []byte{0x01, 0x00, 0x44, 0x00, 0x07, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77},
 			},
 			expectedType:   TagTypeNTAG,
 			expectedUID:    "11223344556677",
@@ -214,13 +217,13 @@ func TestToDetectedTagCompatibilityWithExistingLogic(t *testing.T) {
 	// Test case that mimics real NTAG detection
 	result := AutoPollResult{
 		Type:       AutoPollGeneric106kbps,
-		TargetData: []byte{0x04, 0x00, 0x44, 0x00, 0x07, 0x04, 0x29, 0x80},
+		TargetData: []byte{0x01, 0x00, 0x44, 0x00, 0x07, 0x04, 0x29, 0x80, 0x12, 0x34, 0x56, 0x78},
 	}
 
 	detected := result.ToDetectedTag()
 
 	// Should extract 7-byte UID
-	expectedUID := "04004400070429"
+	expectedUID := "04298012345678"
 	if detected.UID != expectedUID {
 		t.Errorf("Expected UID %s, got %s", expectedUID, detected.UID)
 	}
@@ -270,5 +273,69 @@ func TestAutoPollIsMIFAREPattern(t *testing.T) {
 				t.Errorf("isMIFAREPattern(%X, %02X) = %v, want %v", tc.atq, tc.sak, got, tc.want)
 			}
 		})
+	}
+}
+
+// The device's clone fallback and ToDetectedTag decode the same Type A data.
+func TestAutoPollTypeADecoding(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		uid      string
+		wantType TagType
+		data     []byte
+		atq      []byte
+		sak      byte
+	}{
+		{
+			name: "Classic 1K, 4-byte UID", uid: "63cf41e4", wantType: TagTypeMIFARE,
+			data: []byte{0x01, 0x00, 0x04, 0x08, 0x04, 0x63, 0xCF, 0x41, 0xE4},
+			atq:  []byte{0x00, 0x04}, sak: 0x08,
+		},
+		{
+			name: "Classic 1K, 7-byte UID", uid: "04a1004408b2c3", wantType: TagTypeMIFARE,
+			data: []byte{0x01, 0x00, 0x44, 0x08, 0x07, 0x04, 0xA1, 0x00, 0x44, 0x08, 0xB2, 0xC3},
+			atq:  []byte{0x00, 0x44}, sak: 0x08,
+		},
+		{
+			name: "Mini", uid: "01020304", wantType: TagTypeMIFARE,
+			data: []byte{0x01, 0x00, 0x04, 0x09, 0x04, 0x01, 0x02, 0x03, 0x04},
+			atq:  []byte{0x00, 0x04}, sak: 0x09,
+		},
+		{
+			name: "NTAG", uid: "04112233445566", wantType: TagTypeNTAG,
+			data: []byte{0x01, 0x00, 0x44, 0x00, 0x07, 0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66},
+			atq:  []byte{0x00, 0x44}, sak: 0x00,
+		},
+	}
+	for _, tc := range tests {
+		for _, targetType := range []AutoPollTarget{AutoPollGeneric106kbps, AutoPollMifare, AutoPollISO14443A} {
+			t.Run(fmt.Sprintf("%s/%02X", tc.name, byte(targetType)), func(t *testing.T) {
+				t.Parallel()
+				result := &AutoPollResult{Type: targetType, TargetData: tc.data}
+				for path, got := range map[string]*DetectedTag{
+					"ToDetectedTag": result.ToDetectedTag(),
+					"device":        (&Device{}).convertAutoPollResult(result),
+				} {
+					assert.Equal(t, tc.wantType, got.Type, path)
+					assert.Equal(t, tc.uid, got.UID, path)
+					assert.Equal(t, tc.atq, got.ATQ, path)
+					assert.Equal(t, tc.sak, got.SAK, path)
+				}
+			})
+		}
+	}
+}
+
+func TestParseTypeATargetRejectsShortData(t *testing.T) {
+	t.Parallel()
+	for _, data := range [][]byte{
+		nil,
+		{0x01, 0x00, 0x04, 0x08},
+		{0x01, 0x00, 0x04, 0x08, 0x00},
+		{0x01, 0x00, 0x04, 0x08, 0x04, 0x63, 0xCF},
+	} {
+		_, ok := parseTypeATarget(data)
+		assert.False(t, ok, "%X", data)
 	}
 }
