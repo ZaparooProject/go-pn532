@@ -369,9 +369,10 @@ func (*detector) addPortMetadata(device *detection.DeviceInfo, port *serialPort)
 	}
 }
 
-// probeTimeout bounds one port's probe. A PN532 answers GetFirmwareVersion well
-// inside this even with the wake-up retries. Tests shorten it.
-var probeTimeout = 500 * time.Millisecond
+// probeTimeout bounds one port's probe. It covers the abort of a command a
+// previous process left running and one resend of GetFirmwareVersion after a
+// missed ACK, which a PN532 answers well inside it. Tests shorten it.
+var probeTimeout = 1500 * time.Millisecond
 
 // probePortWithTimeout probes one port without letting it hold up the pass.
 //

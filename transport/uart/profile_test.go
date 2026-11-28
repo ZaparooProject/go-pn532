@@ -175,3 +175,64 @@ func TestResponseACKProfileBehavior(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstCommandAbortsPendingCommand(t *testing.T) {
+	port := &recordingSerialPort{Port: NewMockSerialPort(virt.NewVirtualPN532())}
+	transport := &Transport{
+		port:           port,
+		portName:       "mock://abort-test",
+		currentTimeout: getReadTimeout(),
+	}
+
+	_, err := transport.SendCommand(context.Background(), 0x02, nil)
+	require.NoError(t, err)
+	_, err = transport.SendCommand(context.Background(), 0x02, nil)
+	require.NoError(t, err)
+
+	// Host ACKs written before each command frame.
+	var acksBeforeFrames []int
+	acks := 0
+	for _, write := range port.writes {
+		switch {
+		case bytes.Equal(write, ackFrame):
+			acks++
+		case len(write) > 6 && write[0] == 0x00 && write[1] == 0x00 && write[2] == 0xFF:
+			acksBeforeFrames = append(acksBeforeFrames, acks)
+			acks = 0
+		}
+	}
+	// The first frame follows the abort; the second follows only the ACK of
+	// the first response, so the abort is not repeated.
+	assert.Equal(t, []int{1, 1}, acksBeforeFrames)
+}
+
+// badACKPort passes every write through except the host ACK frame.
+type badACKPort struct {
+	serial.Port
+	err error
+}
+
+func (p *badACKPort) Write(data []byte) (int, error) {
+	if bytes.Equal(data, ackFrame) {
+		return 0, p.err
+	}
+	return p.Port.Write(data) //nolint:wrapcheck // Pass-through wrapper
+}
+
+func TestAbortPendingCommandFailures(t *testing.T) {
+	newTransport := func(port serial.Port) *Transport {
+		return &Transport{port: port, portName: "mock://abort-failure", currentTimeout: getReadTimeout()}
+	}
+
+	// A failed or short write of the abort fails the command.
+	for _, writeErr := range []error{errors.New("write failed"), nil} {
+		transport := newTransport(&badACKPort{Port: NewMockSerialPort(virt.NewVirtualPN532()), err: writeErr})
+		_, err := transport.SendCommand(context.Background(), 0x02, nil)
+		require.Error(t, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	transport := newTransport(NewMockSerialPort(virt.NewVirtualPN532()))
+	require.ErrorIs(t, transport.abortPendingCommand(ctx), context.Canceled)
+}

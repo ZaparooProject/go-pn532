@@ -332,13 +332,14 @@ func TestNTAGTagRawType2WriteNDEFAndVerify(t *testing.T) {
 	for range blocks {
 		transport.QueueResponse(cmdInCommunicateThru, []byte{0x43, 0x00, 0x0A})
 	}
-	for i := range blocks {
-		blockData := make([]byte, ntagBlockSize)
-		start := i * ntagBlockSize
-		end := min(start+ntagBlockSize, len(encoded))
-		copy(blockData, encoded[start:end])
-		responseData := make([]byte, 16)
-		copy(responseData, blockData)
+	// Verification reads four pages per READ, as a real tag answers.
+	reads := (blocks + ntagPagesPerRead - 1) / ntagPagesPerRead
+	for i := range reads {
+		responseData := make([]byte, ntagPagesPerRead*ntagBlockSize)
+		start := i * ntagPagesPerRead * ntagBlockSize
+		if start < len(encoded) {
+			copy(responseData, encoded[start:])
+		}
 		response := append([]byte{0x43, 0x00}, responseData...)
 		transport.QueueResponse(cmdInCommunicateThru, append(response, 0xAA, 0xBB))
 	}
@@ -350,6 +351,19 @@ func TestNTAGTagRawType2WriteNDEFAndVerify(t *testing.T) {
 	tag := NewNTAGTag(device, []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}, 0)
 	tag.tagType = NTAGType213
 	require.NoError(t, tag.WriteNDEF(context.Background(), message))
-	assert.Equal(t, blocks*2+1, transport.GetCallCount(cmdInCommunicateThru))
+	assert.Equal(t, blocks+reads+1, transport.GetCallCount(cmdInCommunicateThru))
 	assert.Zero(t, transport.GetCallCount(cmdInDataExchange))
+}
+
+func TestNTAGTagRawType2VerifyAcceptsSinglePageResponses(t *testing.T) {
+	t.Parallel()
+
+	device, transport := newRawType2Device(t)
+	transport.SetResponse(cmdInCommunicateThru, []byte{0x43, 0x00, 0x01, 0x02, 0x03, 0x04})
+
+	tag := NewNTAGTag(device, []byte{0x04, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC}, 0)
+	tag.tagType = NTAGType213
+	require.NoError(t, tag.verifyWrittenData(context.Background(), []byte{1, 2, 3, 4}, 4))
+	// One four-page read that came back short, then the page on its own.
+	assert.Equal(t, 2, transport.GetCallCount(cmdInCommunicateThru))
 }
