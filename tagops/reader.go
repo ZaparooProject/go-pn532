@@ -199,6 +199,20 @@ func (*TagOperations) trimToExpectedSize(result []byte, expectedBytes int) []byt
 	return result
 }
 
+// ReadMIFAREBlockWithKey reads one MIFARE Classic block after authenticating
+// its sector with the given key (pn532.MIFAREKeyA or pn532.MIFAREKeyB). It
+// returns ErrUnsupportedTag when the current tag is not MIFARE Classic.
+func (t *TagOperations) ReadMIFAREBlockWithKey(ctx context.Context, block, keyType byte, key []byte) ([]byte, error) {
+	if t.tagType != pn532.TagTypeMIFARE || t.mifareInstance == nil {
+		return nil, ErrUnsupportedTag
+	}
+	data, err := t.mifareInstance.ReadBlockWithKey(ctx, block, keyType, key)
+	if err != nil {
+		return nil, fmt.Errorf("read block %d with key: %w", block, err)
+	}
+	return data, nil
+}
+
 // readMIFAREBlocks reads blocks from MIFARE Classic with automatic authentication
 func (t *TagOperations) readMIFAREBlocks(ctx context.Context, startBlock, endBlock byte) ([]byte, error) {
 	var result []byte

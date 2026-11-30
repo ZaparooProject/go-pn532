@@ -288,26 +288,38 @@ func isAdditionalNTAGPattern(atq []byte, sak byte) bool {
 	return false
 }
 
+// mifarePattern is one ATQ/SAK combination known to answer MIFARE Classic
+// commands.
+type mifarePattern struct {
+	name string
+	atq  [2]byte
+	sak  byte
+}
+
+// mifarePatterns lists the ATQ/SAK combinations isMIFAREPattern accepts.
+var mifarePatterns = []mifarePattern{
+	{name: "Classic 1K", atq: [2]byte{0x00, 0x04}, sak: 0x08},
+	{name: "Classic 4K", atq: [2]byte{0x00, 0x02}, sak: 0x18},
+	// MIFARE Mini (5 sectors), used by toy figures such as Disney Infinity
+	{name: "Mini", atq: [2]byte{0x00, 0x04}, sak: sakMIFAREMini},
+	{name: "Mini, 7-byte UID", atq: [2]byte{0x00, 0x44}, sak: sakMIFAREMini},
+	{name: "Classic 1K, 7-byte UID", atq: [2]byte{0x00, 0x44}, sak: 0x08},
+	{name: "Classic 4K, 7-byte UID", atq: [2]byte{0x00, 0x42}, sak: 0x18},
+	// TNP3xxx, the MIFARE Classic 1K variant in Skylanders figures
+	{name: "TNP3xxx", atq: [2]byte{0x0F, 0x01}, sak: 0x01},
+	// Seen on some MIFARE-compatible cards
+	{name: "compatible variant", atq: [2]byte{0x01, 0x00}, sak: 0x04},
+}
+
 // isMIFAREPattern checks if the ATQ and SAK match known MIFARE patterns
 func (*Device) isMIFAREPattern(atq []byte, sak byte) bool {
 	Debugf("isMIFAREPattern - checking ATQ=%X, SAK=0x%02X", atq, sak)
 
-	// MIFARE Classic 1K identification
-	if atq[0] == 0x00 && atq[1] == 0x04 && sak == 0x08 {
-		Debugln("MIFARE pattern matched (Classic 1K)")
-		return true
-	}
-	// MIFARE Classic 4K identification
-	if atq[0] == 0x00 && atq[1] == 0x02 && sak == 0x18 {
-		Debugln("MIFARE pattern matched (Classic 4K)")
-		return true
-	}
-
-	// Additional MIFARE-compatible patterns that may work with MIFARE commands
-	// ATQ=0100, SAK=0x04 - seen on some MIFARE-compatible cards
-	if atq[0] == 0x01 && atq[1] == 0x00 && sak == 0x04 {
-		Debugln("MIFARE pattern matched (compatible variant)")
-		return true
+	for _, p := range mifarePatterns {
+		if atq[0] == p.atq[0] && atq[1] == p.atq[1] && sak == p.sak {
+			Debugf("MIFARE pattern matched (%s)", p.name)
+			return true
+		}
 	}
 
 	Debugln("No MIFARE pattern matched")
