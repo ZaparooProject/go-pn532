@@ -909,6 +909,9 @@ func (s *Session) settleTagType(ctx context.Context, tag *pn532.DetectedTag) (*p
 			return nil, fmt.Errorf("tag type recheck failed: %w", err)
 		}
 		if again == nil {
+			s.stateMutex.Lock()
+			s.lastMissAt = time.Now()
+			s.stateMutex.Unlock()
 			return nil, ErrNoTagInPoll
 		}
 		pn532.Debugf("tag of unknown type detected again as %s (ATQ %X, SAK %02X)", again.Type, again.ATQ, again.SAK)

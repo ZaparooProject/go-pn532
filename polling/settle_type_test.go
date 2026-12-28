@@ -78,6 +78,7 @@ func TestSettleTagType(t *testing.T) {
 			assert.Equal(t, tt.polls, mock.GetCallCount(0x4A)-before)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
+				assert.False(t, session.lastMissAt.IsZero(), "the miss counts toward removal")
 				return
 			}
 			require.NoError(t, err)

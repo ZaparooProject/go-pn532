@@ -692,13 +692,18 @@ func (d *Device) InDeselect(ctx context.Context) error {
 // the card: enough for one that is there, and about 50 ms for one that is not.
 const wakeActivationRetries byte = 0x02
 
+// cleanupTimeout bounds a command that has to reach the reader even though the
+// caller has given up.
+const cleanupTimeout = time.Second
+
 var (
 	errWakeNoTag    = errors.New("the tag is gone")
 	errWakeOtherTag = errors.New("a different tag answered")
 )
 
 // WakeTarget selects a card again after a command to it failed. uid is the card
-// expected; another one is an error.
+// expected; another one is an error and is let go again, so that nothing meant
+// for the first card reaches it.
 //
 // An ISO14443A card that misses a command, or loses power for a moment, goes
 // back to idle and ignores everything until it is selected again. The PN532
@@ -717,7 +722,10 @@ func (d *Device) WakeTarget(ctx context.Context, uid []byte) error {
 	case tag == nil:
 		return fmt.Errorf("wake target: %w", errWakeNoTag)
 	case len(uid) > 0 && !bytes.Equal(tag.UIDBytes, uid):
-		return fmt.Errorf("wake target: %w: found %s", errWakeOtherTag, tag.UID)
+		wakeErr := fmt.Errorf("wake target: %w: found %s", errWakeOtherTag, tag.UID)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		return errors.Join(wakeErr, d.InRelease(cleanupCtx))
 	}
 	return nil
 }
@@ -725,21 +733,25 @@ func (d *Device) WakeTarget(ctx context.Context, uid []byte) error {
 // RedetectTag looks once more for the ISO14443A tag that was there a moment ago
 // and selects it. It returns nil within about 50 ms when there is none, however
 // long the chip has been told to wait for a tag.
-func (d *Device) RedetectTag(ctx context.Context) (*DetectedTag, error) {
+func (d *Device) RedetectTag(ctx context.Context) (tag *DetectedTag, err error) {
 	restore := [3]byte{0xFF, 0x01, 0xFF} // the chip's own (UM0701-02, §7.3.1)
 	if d.maxRetries != nil {
 		restore = *d.maxRetries
 	}
+	// Even a failed command may have reached the chip, and the caller may have
+	// given up by then.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		if restoreErr := d.sendMaxRetries(cleanupCtx, restore); restoreErr != nil {
+			tag, err = nil, errors.Join(err, restoreErr)
+		}
+	}()
+
 	if err := d.sendMaxRetries(ctx, [3]byte{restore[0], restore[1], wakeActivationRetries}); err != nil {
 		return nil, err
 	}
-
-	tag, err := d.InListPassiveTarget(ctx, 0x00)
-
-	if restoreErr := d.sendMaxRetries(ctx, restore); restoreErr != nil && err == nil {
-		return nil, restoreErr
-	}
-	return tag, err
+	return d.InListPassiveTarget(ctx, 0x00)
 }
 
 func (d *Device) sendMaxRetries(ctx context.Context, retries [3]byte) error {

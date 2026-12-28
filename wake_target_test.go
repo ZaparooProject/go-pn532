@@ -29,11 +29,13 @@ import (
 // it again, and InSelect reports success without waking it.
 type sleepyCard struct {
 	*MockTransport
+	onFind     func() error
 	uid        []byte
 	retries    [][]byte
-	loseBefore int // the READ that finds the card asleep, 1-based
+	loseBefore int
 	reads      int
 	finds      int
+	releases   int
 	asleep     bool
 	gone       bool
 }
@@ -51,7 +53,10 @@ func newSleepyCard(t *testing.T, loseBefore int) (*Device, *sleepyCard) {
 	return device, card
 }
 
-func (c *sleepyCard) SendCommand(_ context.Context, cmd byte, args []byte) ([]byte, error) {
+func (c *sleepyCard) SendCommand(ctx context.Context, cmd byte, args []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch cmd {
 	case cmdRFConfiguration:
 		if args[0] == 0x05 {
@@ -60,13 +65,11 @@ func (c *sleepyCard) SendCommand(_ context.Context, cmd byte, args []byte) ([]by
 		return []byte{0x33}, nil
 	case cmdInSelect:
 		return []byte{0x55, 0x00}, nil
+	case cmdInRelease:
+		c.releases++
+		return []byte{0x53, 0x00}, nil
 	case cmdInListPassiveTarget:
-		c.finds++
-		if c.gone {
-			return []byte{0x4B, 0x00}, nil
-		}
-		c.asleep = false
-		return append([]byte{0x4B, 0x01, 0x01, 0x00, 0x44, 0x00, 0x07}, c.uid...), nil
+		return c.find()
 	case cmdInDataExchange:
 		c.reads++
 		if c.reads == c.loseBefore {
@@ -79,6 +82,20 @@ func (c *sleepyCard) SendCommand(_ context.Context, cmd byte, args []byte) ([]by
 	default:
 		return nil, errors.New("unexpected command")
 	}
+}
+
+func (c *sleepyCard) find() ([]byte, error) {
+	c.finds++
+	if c.onFind != nil {
+		if err := c.onFind(); err != nil {
+			return nil, err
+		}
+	}
+	if c.gone {
+		return []byte{0x4B, 0x00}, nil
+	}
+	c.asleep = false
+	return append([]byte{0x4B, 0x01, 0x01, 0x00, 0x44, 0x00, 0x07}, c.uid...), nil
 }
 
 func TestNTAG_ReadBlock_WakesCardBeforeRetry(t *testing.T) {
@@ -127,6 +144,23 @@ func TestDevice_WakeTarget(t *testing.T) {
 	require.NoError(t, device.WakeTarget(context.Background(), card.uid))
 	assert.Equal(t, []byte{0xFF, 0x01, 0xFF}, card.retries[len(card.retries)-1], "the chip's own configuration")
 	require.ErrorIs(t, device.WakeTarget(context.Background(), []byte{4, 1, 2, 3, 4, 5, 6}), errWakeOtherTag)
+	assert.Equal(t, 1, card.releases, "the other card is let go, so no write can reach it")
 	card.gone = true
 	require.ErrorIs(t, device.WakeTarget(context.Background(), card.uid), errWakeNoTag)
+}
+
+func TestDevice_RedetectTag_RestoresRetriesAfterCancel(t *testing.T) {
+	t.Parallel()
+
+	device, card := newSleepyCard(t, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	card.onFind = func() error {
+		cancel()
+		return ctx.Err()
+	}
+
+	_, err := device.RedetectTag(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, []byte{0xFF, 0x01, 0xFF}, card.retries[len(card.retries)-1])
 }
