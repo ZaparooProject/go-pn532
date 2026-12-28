@@ -173,6 +173,15 @@ func (t *NTAGTag) HasNDEF() bool {
 	return t.hasNDEF
 }
 
+// exchangeRead sends a READ for four pages from page. Before each retry it
+// selects the card again, because a card that missed a command is idle and
+// would ignore the retry.
+func (t *NTAGTag) exchangeRead(ctx context.Context, page uint8) ([]byte, error) {
+	return t.device.exchangeWithRecovery(ctx, []byte{ntagCmdRead, page}, func(ctx context.Context) error {
+		return t.device.WakeTarget(ctx, t.uid)
+	})
+}
+
 // ReadBlock reads a block from the NTAG tag.
 func (t *NTAGTag) ReadBlock(ctx context.Context, block uint8) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -186,7 +195,7 @@ func (t *NTAGTag) ReadBlock(ctx context.Context, block uint8) ([]byte, error) {
 		return data, nil
 	}
 
-	data, err := t.device.SendDataExchangeWithRetry(ctx, []byte{ntagCmdRead, block})
+	data, err := t.exchangeRead(ctx, block)
 	if err != nil {
 		// If we get authentication error 14, try InCommunicateThru as fallback for clone devices
 		if IsPN532AuthenticationError(err) {
@@ -430,7 +439,7 @@ func (t *NTAGTag) readRawPages(ctx context.Context, startPage uint8, pageCount i
 	}
 
 	// NTAG READ command returns 16 bytes (4 pages) starting from the specified page
-	data, err := t.device.SendDataExchangeWithRetry(ctx, []byte{ntagCmdRead, startPage})
+	data, err := t.exchangeRead(ctx, startPage)
 	if err != nil {
 		return nil, err
 	}
@@ -1010,7 +1019,7 @@ func (t *NTAGTag) readPagesForVerify(ctx context.Context, block uint8, pages int
 		}
 	}
 
-	data, err := t.device.SendDataExchangeWithRetry(ctx, []byte{ntagCmdRead, block})
+	data, err := t.exchangeRead(ctx, block)
 	switch {
 	case err == nil && len(data) >= ntagBlockSize:
 		return data[:len(data)/ntagBlockSize*ntagBlockSize], nil
@@ -1589,7 +1598,7 @@ func (t *NTAGTag) readBlockWithRetry(ctx context.Context, block uint8) ([]byte, 
 		}
 
 		// SendDataExchangeWithRetry handles timeout (0x01) retries internally
-		data, err := t.device.SendDataExchangeWithRetry(ctx, []byte{ntagCmdRead, block})
+		data, err := t.exchangeRead(ctx, block)
 		if err != nil {
 			// If we get authentication error 14, try InCommunicateThru as fallback for clone devices
 			if IsPN532AuthenticationError(err) {
