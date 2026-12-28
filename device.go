@@ -75,8 +75,8 @@ type Device struct {
 	// in Unix nanoseconds.
 	lastTargetReply atomic.Int64
 	// receiverGain is the gain SetReceiverGain chose, in dB, or 0 for the
-	// chip's own. The chip forgets it when it loses power, so Init and
-	// HardReset set it again.
+	// chip's own. The chip forgets it when it loses power, so Init,
+	// Reset and HardReset set it again.
 	receiverGain int
 }
 
@@ -550,7 +550,8 @@ func receiverGainBits(gain int) (bits byte, ok bool) {
 // but fails to read, or is not seen at all, and reads well from further away.
 // A lower gain fixes that and shortens the range.
 //
-// The setting is kept across Init, Reset and HardReset.
+// Init, Reset and HardReset set the gain again. If that fails they still
+// succeed, and the reader works at its default gain.
 func (d *Device) SetReceiverGain(ctx context.Context, gain int) error {
 	if _, ok := receiverGainBits(gain); !ok {
 		return fmt.Errorf("%w: receiver gain %d dB, must be one of %v", ErrInvalidParameter, gain, ReceiverGains())
@@ -560,6 +561,12 @@ func (d *Device) SetReceiverGain(ctx context.Context, gain int) error {
 	}
 	d.receiverGain = gain
 	return nil
+}
+
+// ReceiverGain returns the gain SetReceiverGain chose, in dB, or 0 for the
+// chip's own.
+func (d *Device) ReceiverGain() int {
+	return d.receiverGain
 }
 
 func (d *Device) sendReceiverGain(ctx context.Context, gain int) error {
