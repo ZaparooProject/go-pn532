@@ -16,6 +16,7 @@
 package polling
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -647,6 +648,9 @@ func (s *Session) executeSinglePollingCycle(ctx context.Context) error {
 	defer cancel()
 
 	detectedTag, err := s.performSinglePoll(pollCtx)
+	if err == nil {
+		detectedTag, err = s.settleTagType(pollCtx, detectedTag)
+	}
 	if err != nil {
 		return s.handlePollError(ctx, err)
 	}
@@ -875,6 +879,52 @@ func (s *Session) performSinglePoll(ctx context.Context) (*pn532.DetectedTag, er
 	}
 
 	return tag, nil
+}
+
+const (
+	// typeRechecks is how many more times a tag of unknown type is detected
+	// before it is taken to be one.
+	typeRechecks = 3
+	// typeRecheckDelay gives a card that is still moving time to settle.
+	typeRecheckDelay = 20 * time.Millisecond
+)
+
+// settleTagType detects a tag of unknown type again before it is reported. A
+// card caught while it slides into place can answer with a garbled ATQ or SAK,
+// and trying to read it as every known type takes seconds. A tag that gives the
+// same answer twice really is of unknown type.
+//
+// One that is no longer there gives ErrNoTagInPoll, the same as a poll that
+// found nothing.
+func (s *Session) settleTagType(ctx context.Context, tag *pn532.DetectedTag) (*pn532.DetectedTag, error) {
+	for i := 0; i < typeRechecks && tag.Type == pn532.TagTypeUnknown && !s.isPresent(tag.UID); i++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(typeRecheckDelay):
+		}
+
+		again, err := s.device.RedetectTag(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("tag type recheck failed: %w", err)
+		}
+		if again == nil {
+			return nil, ErrNoTagInPoll
+		}
+		pn532.Debugf("tag of unknown type detected again as %s (ATQ %X, SAK %02X)", again.Type, again.ATQ, again.SAK)
+		if again.UID == tag.UID && again.SAK == tag.SAK && bytes.Equal(again.ATQ, tag.ATQ) {
+			return again, nil
+		}
+		tag = again
+	}
+	return tag, nil
+}
+
+// isPresent reports whether uid is the card already reported as present.
+func (s *Session) isPresent(uid string) bool {
+	s.stateMutex.RLock()
+	defer s.stateMutex.RUnlock()
+	return s.state.Present && s.state.LastUID == uid
 }
 
 // pollTarget sends the ISO14443A poll, then the FeliCa poll if that found

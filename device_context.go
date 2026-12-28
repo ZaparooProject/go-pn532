@@ -586,39 +586,40 @@ func isRetryableRFError(err error) bool {
 //   - 15ms delay between retries (allows RF stabilization)
 //   - Retries on timeout (0x01) and RF errors (CRC, parity, framing, etc.)
 func (d *Device) SendDataExchangeWithRetry(ctx context.Context, data []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return d.exchangeWithRecovery(ctx, data, nil)
+}
+
+// exchangeWithRecovery is SendDataExchangeWithRetry with a step to run
+// before each retry. When that step fails there is nothing to talk to, so the
+// attempt is used up without sending the command.
+func (d *Device) exchangeWithRecovery(
+	ctx context.Context, data []byte, beforeRetry func(context.Context) error,
+) ([]byte, error) {
 	const maxAttempts = 3
 	const retryDelay = 15 * time.Millisecond
 
-	var lastErr error
-	for attempt := range maxAttempts {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			if lastErr != nil {
-				return nil, lastErr
+	result, err := d.SendDataExchange(ctx, data)
+	for attempt := 2; attempt <= maxAttempts && isRetryableRFError(err); attempt++ {
+		Debugf("SendDataExchangeWithRetry: RF error, attempt %d after %v: %v", attempt, retryDelay, err)
+		time.Sleep(retryDelay)
+		if ctx.Err() != nil {
+			break
+		}
+		if beforeRetry != nil {
+			if skipErr := beforeRetry(ctx); skipErr != nil {
+				Debugf("SendDataExchangeWithRetry: attempt %d skipped: %v", attempt, skipErr)
+				continue
 			}
-			return nil, ctxErr
 		}
-
-		result, err := d.SendDataExchange(ctx, data)
-		if err == nil {
-			if attempt > 0 {
-				Debugf("SendDataExchangeWithRetry: succeeded on attempt %d", attempt+1)
-			}
-			return result, nil
-		}
-
-		if !isRetryableRFError(err) {
-			return nil, err
-		}
-
-		// RF error - save it and retry after delay
-		lastErr = err
-		if attempt < maxAttempts-1 {
-			Debugf("SendDataExchangeWithRetry: RF error on attempt %d, retrying after %v", attempt+1, retryDelay)
-			time.Sleep(retryDelay)
-		}
+		result, err = d.SendDataExchange(ctx, data)
 	}
-
-	return nil, lastErr
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // SendRawCommand sends a raw command with context support
@@ -684,6 +685,68 @@ func (d *Device) InDeselect(ctx context.Context) error {
 		return fmt.Errorf("InDeselect failed with status: %02x", res[1])
 	}
 
+	return nil
+}
+
+// wakeActivationRetries is MxRtyPassiveActivation while RedetectTag looks for
+// the card: enough for one that is there, and about 50 ms for one that is not.
+const wakeActivationRetries byte = 0x02
+
+var (
+	errWakeNoTag    = errors.New("the tag is gone")
+	errWakeOtherTag = errors.New("a different tag answered")
+)
+
+// WakeTarget selects a card again after a command to it failed. uid is the card
+// expected; another one is an error.
+//
+// An ISO14443A card that misses a command, or loses power for a moment, goes
+// back to idle and ignores everything until it is selected again. The PN532
+// does not notice: InSelect does nothing for a target it still holds as
+// selected (UM0701-02, §7.3.12). InDeselect followed by InSelect does wake the
+// card, but the PN532 then waits without limit for one that has been taken
+// away. InListPassiveTarget wakes it and honors a retry count.
+//
+// The card loses any authentication, so this is not for use in the middle of a
+// MIFARE Classic session.
+func (d *Device) WakeTarget(ctx context.Context, uid []byte) error {
+	tag, err := d.RedetectTag(ctx)
+	switch {
+	case err != nil:
+		return fmt.Errorf("wake target: %w", err)
+	case tag == nil:
+		return fmt.Errorf("wake target: %w", errWakeNoTag)
+	case len(uid) > 0 && !bytes.Equal(tag.UIDBytes, uid):
+		return fmt.Errorf("wake target: %w: found %s", errWakeOtherTag, tag.UID)
+	}
+	return nil
+}
+
+// RedetectTag looks once more for the ISO14443A tag that was there a moment ago
+// and selects it. It returns nil within about 50 ms when there is none, however
+// long the chip has been told to wait for a tag.
+func (d *Device) RedetectTag(ctx context.Context) (*DetectedTag, error) {
+	restore := [3]byte{0xFF, 0x01, 0xFF} // the chip's own (UM0701-02, §7.3.1)
+	if d.maxRetries != nil {
+		restore = *d.maxRetries
+	}
+	if err := d.sendMaxRetries(ctx, [3]byte{restore[0], restore[1], wakeActivationRetries}); err != nil {
+		return nil, err
+	}
+
+	tag, err := d.InListPassiveTarget(ctx, 0x00)
+
+	if restoreErr := d.sendMaxRetries(ctx, restore); restoreErr != nil && err == nil {
+		return nil, restoreErr
+	}
+	return tag, err
+}
+
+func (d *Device) sendMaxRetries(ctx context.Context, retries [3]byte) error {
+	payload := []byte{0x05, retries[0], retries[1], retries[2]} // CfgItem: MaxRetries
+	if _, err := d.transport.SendCommand(ctx, cmdRFConfiguration, payload); err != nil {
+		return fmt.Errorf("failed to set retries: %w", err)
+	}
 	return nil
 }
 

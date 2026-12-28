@@ -67,6 +67,10 @@ type Device struct {
 	transport       Transport
 	config          *DeviceConfig
 	firmwareVersion *FirmwareVersion
+	// maxRetries is the last MaxRetries configuration sent to the chip:
+	// MxRtyATR, MxRtyPSL and MxRtyPassiveActivation. RedetectTag changes it
+	// for one command and puts it back.
+	maxRetries *[3]byte
 	// lastTargetReply is when the last InListPassiveTarget reply arrived,
 	// in Unix nanoseconds.
 	lastTargetReply atomic.Int64
@@ -493,18 +497,15 @@ func (d *Device) IsAutoPollSupported() bool {
 func (d *Device) SetPassiveActivationRetries(ctx context.Context, maxRetries byte) error {
 	// RF Configuration item 0x05 - MaxRetries
 	// Payload: [MxRtyATR, MxRtyPSL, MxRtyPassiveActivation]
-	configPayload := []byte{
-		0x05,       // CfgItem: MaxRetries
+	retries := [3]byte{
 		0x00,       // MxRtyATR (use default)
 		0x00,       // MxRtyPSL (use default)
 		maxRetries, // MxRtyPassiveActivation
 	}
-
-	_, err := d.transport.SendCommand(ctx, cmdRFConfiguration, configPayload)
-	if err != nil {
+	if err := d.sendMaxRetries(ctx, retries); err != nil {
 		return fmt.Errorf("failed to set passive activation retries: %w", err)
 	}
-
+	d.maxRetries = &retries
 	return nil
 }
 
@@ -536,18 +537,15 @@ func (d *Device) SetPollingRetriesWithActivation(
 ) error {
 	// RF Configuration item 0x05 - MaxRetries
 	// Payload: [MxRtyATR, MxRtyPSL, MxRtyPassiveActivation]
-	configPayload := []byte{
-		0x05,                   // CfgItem: MaxRetries
+	retries := [3]byte{
 		mxRtyATR,               // MxRtyATR (retry count for passive target detection)
 		0x01,                   // MxRtyPSL (default)
 		mxRtyPassiveActivation, // MxRtyPassiveActivation
 	}
-
-	_, err := d.transport.SendCommand(ctx, cmdRFConfiguration, configPayload)
-	if err != nil {
+	if err := d.sendMaxRetries(ctx, retries); err != nil {
 		return fmt.Errorf("failed to set polling retries: %w", err)
 	}
-
+	d.maxRetries = &retries
 	return nil
 }
 
