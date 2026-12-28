@@ -69,5 +69,12 @@ jobs:
             exit 0
           fi
 
+          # Someone may have started another attempt since.
+          now="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.status) \(.run_attempt)"')"
+          if [ "$now" != "completed $ATTEMPT" ]; then
+            echo "The run has moved on from attempt $ATTEMPT ($now)."
+            exit 0
+          fi
+
           gh run rerun "$RUN_ID" --failed
           echo "::notice::Started attempt $((ATTEMPT + 1)): $waiting job(s) never got a runner."
