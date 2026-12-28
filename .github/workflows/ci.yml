@@ -73,11 +73,11 @@ jobs:
     # Macs are the scarcest runners, so macOS runs the integration tests here
     # instead of asking for a second one.
     - name: Run integration tests (macOS)
-      if: runner.os == 'macOS'
+      if: ${{ !cancelled() && runner.os == 'macOS' }}
       run: go test -v -race -timeout=15m -tags=integration ./...
 
     - name: Run integration tests with deadlock detection (macOS)
-      if: runner.os == 'macOS'
+      if: ${{ !cancelled() && runner.os == 'macOS' }}
       run: go test -v -race -timeout=15m "-tags=integration,deadlock" ./...
 
   integration:
