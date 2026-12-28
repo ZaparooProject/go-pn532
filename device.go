@@ -74,6 +74,10 @@ type Device struct {
 	// lastTargetReply is when the last InListPassiveTarget reply arrived,
 	// in Unix nanoseconds.
 	lastTargetReply atomic.Int64
+	// receiverGain is the gain SetReceiverGain chose, in dB, or 0 for the
+	// chip's own. The chip forgets it when it loses power, so Init,
+	// Reset and HardReset set it again.
+	receiverGain int
 }
 
 // LastTargetReply returns when the reader last answered an
@@ -507,6 +511,91 @@ func (d *Device) SetPassiveActivationRetries(ctx context.Context, maxRetries byt
 	}
 	d.maxRetries = &retries
 	return nil
+}
+
+// DefaultReceiverGain is the receiver gain the PN532 starts with, in dB.
+const DefaultReceiverGain = 38
+
+// ReceiverGains returns the receiver gains the PN532 can use, in dB.
+func ReceiverGains() []int {
+	return []int{18, 23, 33, 38, 43, 48}
+}
+
+// receiverGainBits returns the RxGain field of CIU_RFCfg for a gain in dB
+// (PN532/C1 data sheet, table 245). ok is false for a gain the chip lacks.
+func receiverGainBits(gain int) (bits byte, ok bool) {
+	switch gain {
+	case 18:
+		return 0b010, true
+	case 23:
+		return 0b011, true
+	case 33:
+		return 0b100, true
+	case 38:
+		return 0b101, true
+	case 43:
+		return 0b110, true
+	case 48:
+		return 0b111, true
+	default:
+		return 0, false
+	}
+}
+
+// SetReceiverGain sets how much the PN532 amplifies what it receives from
+// ISO14443A tags, in dB. See ReceiverGains.
+//
+// The default suits a tag a few centimetres away. A tag held almost against
+// the antenna can overload the receiver, which shows as a tag that is detected
+// but fails to read, or is not seen at all, and reads well from further away.
+// A lower gain fixes that and shortens the range.
+//
+// Init, Reset and HardReset set the gain again. If that fails they still
+// succeed, and the reader works at its default gain.
+func (d *Device) SetReceiverGain(ctx context.Context, gain int) error {
+	if _, ok := receiverGainBits(gain); !ok {
+		return fmt.Errorf("%w: receiver gain %d dB, must be one of %v", ErrInvalidParameter, gain, ReceiverGains())
+	}
+	if err := d.sendReceiverGain(ctx, gain); err != nil {
+		return err
+	}
+	d.receiverGain = gain
+	return nil
+}
+
+// ReceiverGain returns the gain SetReceiverGain chose, in dB, or 0 for the
+// chip's own.
+func (d *Device) ReceiverGain() int {
+	return d.receiverGain
+}
+
+func (d *Device) sendReceiverGain(ctx context.Context, gain int) error {
+	bits, _ := receiverGainBits(gain)
+	// The command sets all of the 106 kbps type A analog registers together.
+	// Everything but the gain keeps its default (UM0701-02, table 19).
+	payload := []byte{
+		0x0A,             // CfgItem: analog settings, 106 kbps type A
+		bits<<4 | 0x09,   // CIU_RFCfg: RxGain and the default RFLevel
+		0xF4, 0x3F, 0x11, // CIU_GsNOn, CIU_CWGsP, CIU_ModGsP
+		0x4D, 0x85, 0x61, // CIU_Demod with own RF on, CIU_RxThreshold, CIU_Demod with own RF off
+		0x6F, 0x26, 0x62, // CIU_GsNOff, CIU_ModWidth, CIU_MifNFC
+		0x87, // CIU_TxBitPhase
+	}
+	if _, err := d.transport.SendCommand(ctx, cmdRFConfiguration, payload); err != nil {
+		return fmt.Errorf("failed to set receiver gain: %w", err)
+	}
+	return nil
+}
+
+// restoreReceiverGain sets a chosen gain again after the chip was
+// reinitialized. A failure leaves the reader working at its default.
+func (d *Device) restoreReceiverGain(ctx context.Context) {
+	if d.receiverGain == 0 {
+		return
+	}
+	if err := d.sendReceiverGain(ctx, d.receiverGain); err != nil {
+		Debugf("receiver gain not restored: %v", err)
+	}
 }
 
 // SetPollingRetries configures the MxRtyATR parameter for passive target detection retries.

@@ -782,6 +782,7 @@ func (s *Session) attemptSleepRecovery(ctx context.Context, recoverer DeviceReco
 		return nil
 	}
 
+	gain := s.device.ReceiverGain()
 	if err := recoverer.AttemptRecovery(ctx); err != nil {
 		return fmt.Errorf("sleep recovery failed: %w", err)
 	}
@@ -794,8 +795,24 @@ func (s *Session) attemptSleepRecovery(ctx context.Context, recoverer DeviceReco
 		}
 		s.stateMutex.Unlock()
 	}
+	s.restoreReceiverGain(ctx, gain)
 	s.restoreFeliCaRetries(ctx)
 	return nil
+}
+
+// restoreReceiverGain sets the receiver gain again after a recovery, which may
+// have woken a chip that forgot it or opened a new device. A gain already set on
+// a new device wins. A failure leaves the reader working at its default gain.
+func (s *Session) restoreReceiverGain(ctx context.Context, gain int) {
+	if own := s.device.ReceiverGain(); own != 0 {
+		gain = own
+	}
+	if gain == 0 {
+		return
+	}
+	if err := s.device.SetReceiverGain(ctx, gain); err != nil {
+		pn532.Debugf("restoring receiver gain failed: %v", err)
+	}
 }
 
 // waitForNextPollOrPause waits for the next poll interval or handles pause signals

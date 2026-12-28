@@ -47,6 +47,7 @@ func (d *Device) Init(ctx context.Context) error {
 		// Some older firmware versions might not support this configuration
 		_ = err
 	}
+	d.restoreReceiverGain(ctx)
 
 	// Get firmware version (if supported by transport)
 	if !skipFirmwareVersion {
@@ -111,6 +112,8 @@ func (d *Device) HardReset(ctx context.Context) error {
 	if err := d.SAMConfiguration(ctx, SAMModeNormal, 0, 0); err != nil {
 		return fmt.Errorf("HardReset SAMConfiguration failed: %w", err)
 	}
+
+	d.restoreReceiverGain(ctx)
 
 	Debugln("HardReset: recovery successful")
 	return nil
